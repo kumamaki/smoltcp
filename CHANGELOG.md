@@ -6,7 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- None yet!
+- tcp: store the `SYN|ACK` advertised window in scaled units on passive sockets and skip window updates during `SYN-SENT` and `SYN-RECEIVED`.
 
 ## [0.14.0] - 2026-08-07
 

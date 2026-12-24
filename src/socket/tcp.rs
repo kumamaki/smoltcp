@@ -2414,11 +2414,7 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
     fn window_to_update(&self) -> bool {
         match self.state {
-            State::SynSent
-            | State::SynReceived
-            | State::Established
-            | State::FinWait1
-            | State::FinWait2 => {
+            State::Established | State::FinWait1 | State::FinWait2 => {
                 let new_win = self.scaled_window();
                 if let Some(last_win) = self.last_scaled_window() {
                     new_win > 0 && new_win / 2 >= last_win
@@ -2825,7 +2821,13 @@ impl<'a> Socket<'a> {
             .remote_last_seq
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
-        self.remote_last_win = repr.window_len;
+        self.remote_last_win = if repr.control == TcpControl::Syn {
+            // SYN and SYN|ACK carry an unscaled window (RFC 7323), whereas
+            // `last_scaled_window()` and `process()` read `remote_last_win` as scaled.
+            repr.window_len >> self.remote_win_shift
+        } else {
+            repr.window_len
+        };
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -9871,5 +9873,114 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_listen_syn_ack_stores_scaled_last_win() {
+        let rx_cap = 256 * 1024;
+        let expected_shift = 3;
+
+        // 1. SYN|ACK stores the unscaled window in scaled units, does not loop in SynReceived,
+        //    and emits a window update once Established to open the full scaled window.
+        let mut s = socket_with_buffer_sizes(64, rx_cap);
+        s.socket.listen(LISTEN_END).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(expected_shift),
+                window_len: u16::MAX,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.state, State::SynReceived);
+        assert_eq!(s.remote_last_win, u16::MAX >> expected_shift);
+        assert_ne!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: (rx_cap >> expected_shift) as u16,
+                ..RECV_TEMPL
+            }]
+        );
+
+        // 2. Before the post-handshake window update leaves, a segment beyond the SYN|ACK
+        //    unscaled window (and past rx_cap) is rejected as out-of-window instead of
+        //    over-accepting into `rx_buffer`.
+        let mut s = socket_with_buffer_sizes(64, rx_cap);
+        s.socket.listen(LISTEN_END).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(expected_shift),
+                window_len: u16::MAX,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        // Segment starting past rx_cap (which would be inside `u16::MAX << 3 = 524_280` if
+        // `remote_last_win` had been stored unscaled) must be rejected cleanly with an ACK.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 300_000,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"oob"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: (rx_cap >> expected_shift) as u16,
+                ..RECV_TEMPL
+            })
+        );
     }
 }
