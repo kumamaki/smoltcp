@@ -6,6 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- tcp: add on-demand `PagedRecvBuffer` backed by a shared `PageBudget`, plus `set_recv_window_limit` and `needs_window_update`.
 - tcp: store the `SYN|ACK` advertised window in scaled units on passive sockets and skip window updates during `SYN-SENT` and `SYN-RECEIVED`.
 
 ## [0.14.0] - 2026-08-07

@@ -12,6 +12,8 @@ use crate::phy::PacketMeta;
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
 use crate::storage::{Assembler, RingBuffer};
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+use crate::storage::{PagedRecvBuffer, ReservedPages};
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
@@ -100,6 +102,190 @@ impl core::error::Error for RecvError {}
 
 /// A TCP socket ring buffer.
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
+
+#[derive(Debug)]
+enum RxBuffer<'a> {
+    Ring(SocketBuffer<'a>),
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    Paged(PagedRecvBuffer),
+}
+
+#[must_use]
+struct RxReservation {
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pages: Option<ReservedPages>,
+}
+
+impl RxReservation {
+    fn none() -> Self {
+        Self {
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            pages: None,
+        }
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn paged(pages: ReservedPages) -> Self {
+        Self { pages: Some(pages) }
+    }
+}
+
+impl<'a> RxBuffer<'a> {
+    #[inline]
+    fn capacity(&self) -> usize {
+        match self {
+            RxBuffer::Ring(buf) => buf.capacity(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.capacity(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            RxBuffer::Ring(buf) => buf.len(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.len(),
+        }
+    }
+
+    #[inline]
+    fn window(&self) -> usize {
+        match self {
+            RxBuffer::Ring(buf) => buf.window(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.window(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            RxBuffer::Ring(buf) => buf.is_empty(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.is_empty(),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            RxBuffer::Ring(buf) => buf.clear(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.clear(),
+        }
+    }
+
+    fn reclaim_if_empty(&mut self) {
+        match self {
+            RxBuffer::Ring(_) => {}
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.reclaim_if_empty(),
+        }
+    }
+
+    fn drop_consumed_front_pages(&mut self) {
+        match self {
+            RxBuffer::Ring(_) => {}
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.drop_consumed_front_pages(),
+        }
+    }
+
+    fn discard_unallocated(&mut self) {
+        match self {
+            RxBuffer::Ring(_) => {}
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.discard_unallocated(),
+        }
+    }
+
+    fn reserve_unallocated(&mut self, offset: usize, data_len: usize) -> Result<RxReservation, ()> {
+        match self {
+            RxBuffer::Ring(_) => {
+                let _ = (offset, data_len);
+                Ok(RxReservation::none())
+            }
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf
+                .reserve_unallocated(offset, data_len)
+                .map(RxReservation::paged),
+        }
+    }
+
+    fn release_reservation(&self, reservation: RxReservation) {
+        match self {
+            RxBuffer::Ring(_) => {
+                let _ = reservation;
+            }
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => {
+                if let Some(reserved) = reservation.pages {
+                    buf.release_reservation(reserved);
+                }
+            }
+        }
+    }
+
+    fn write_reserved(&mut self, offset: usize, data: &[u8], reservation: RxReservation) -> usize {
+        match self {
+            RxBuffer::Ring(buf) => {
+                let _ = reservation;
+                buf.write_unallocated(offset, data)
+            }
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => {
+                let reserved = reservation
+                    .pages
+                    .expect("paged write requires reserved pages");
+                buf.write_reserved(offset, data, reserved);
+                data.len()
+            }
+        }
+    }
+
+    fn enqueue_unallocated(&mut self, count: usize) {
+        match self {
+            RxBuffer::Ring(buf) => buf.enqueue_unallocated(count),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.enqueue_unallocated(count),
+        }
+    }
+
+    fn dequeue_many_with<'b, R, F>(&'b mut self, f: F) -> (usize, R)
+    where
+        F: FnOnce(&'b mut [u8]) -> (usize, R),
+    {
+        match self {
+            RxBuffer::Ring(buf) => buf.dequeue_many_with(f),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.dequeue_many_with(f),
+        }
+    }
+
+    fn dequeue_slice(&mut self, data: &mut [u8]) -> usize {
+        match self {
+            RxBuffer::Ring(buf) => buf.dequeue_slice(data),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.dequeue_slice(data),
+        }
+    }
+
+    fn get_allocated(&mut self, offset: usize, size: usize) -> &[u8] {
+        match self {
+            RxBuffer::Ring(buf) => buf.get_allocated(offset, size),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.get_allocated(offset, size),
+        }
+    }
+
+    fn read_allocated(&mut self, offset: usize, data: &mut [u8]) -> usize {
+        match self {
+            RxBuffer::Ring(buf) => buf.read_allocated(offset, data),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(buf) => buf.read_allocated(offset, data),
+        }
+    }
+}
 
 /// The state of a TCP socket, according to [RFC 793].
 ///
@@ -472,7 +658,8 @@ pub struct Socket<'a> {
     timer: Timer,
     rtte: RttEstimator,
     assembler: Assembler,
-    rx_buffer: SocketBuffer<'a>,
+    rx_buffer: RxBuffer<'a>,
+    rx_window_limit: Option<usize>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
@@ -567,13 +754,25 @@ const DEFAULT_MSS: usize = 536;
 const MIN_REMOTE_MSS: usize = 48;
 
 impl<'a> Socket<'a> {
-    #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
     pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
     where
         T: Into<SocketBuffer<'a>>,
     {
-        let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
+        Self::new_inner(RxBuffer::Ring(rx_buffer.into()), tx_buffer.into())
+    }
+
+    /// Create a socket using an on-demand paged receive buffer and a ring transmit buffer.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub fn new_paged<T>(rx_buffer: PagedRecvBuffer, tx_buffer: T) -> Socket<'a>
+    where
+        T: Into<SocketBuffer<'a>>,
+    {
+        Self::new_inner(RxBuffer::Paged(rx_buffer), tx_buffer.into())
+    }
+
+    #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
+    fn new_inner(rx_buffer: RxBuffer<'a>, tx_buffer: SocketBuffer<'a>) -> Socket<'a> {
         let rx_capacity = rx_buffer.capacity();
 
         // From RFC 1323:
@@ -593,6 +792,7 @@ impl<'a> Socket<'a> {
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
+            rx_window_limit: None,
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
@@ -757,12 +957,76 @@ impl<'a> Socket<'a> {
         self.synack_paused = pause;
     }
 
+    /// Return the configured upper bound on how far past `RCV.NXT` the socket may
+    /// advertise in outgoing window updates, if any.
+    #[inline]
+    pub fn recv_window_limit(&self) -> Option<usize> {
+        self.rx_window_limit
+    }
+
+    /// Cap how far past `RCV.NXT` the socket may advertise in outgoing receive
+    /// window fields, without moving an already-advertised right edge backward.
+    ///
+    /// Pass `None` to remove the limit and advertise the full available receive
+    /// buffer window. When window scaling is active (`shift > 0`) and the window
+    /// is contracting toward a lower limit, rounding the remaining promised window
+    /// up to the scale step can advance the advertised right edge slightly on
+    /// acknowledgements covering fewer than `1 << shift` bytes.
+    #[inline]
+    pub fn set_recv_window_limit(&mut self, limit: Option<usize>) {
+        self.rx_window_limit = limit;
+    }
+
+    /// Return whether the receive window has grown enough to warrant sending an
+    /// immediate window update on the next egress poll.
+    #[inline]
+    pub fn needs_window_update(&self) -> bool {
+        self.window_to_update()
+    }
+
+    #[inline]
+    fn promised_window_remaining(&self) -> usize {
+        let Some(last_ack) = self.remote_last_ack else {
+            return 0;
+        };
+        let next_ack = self.remote_seq_no + self.rx_buffer.len();
+        let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
+        let prev_edge = last_ack + last_win;
+        if prev_edge > next_ack {
+            prev_edge - next_ack
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn round_up_to_shift(bytes: usize, shift: u8) -> usize {
+        if shift == 0 || bytes == 0 {
+            return bytes;
+        }
+        let step = 1usize << shift;
+        bytes.saturating_add(step - 1) & !(step - 1)
+    }
+
     /// Return the current window field value, including scaling according to RFC 1323.
     ///
     /// Used in internal calculations as well as packet generation.
     #[inline]
     fn scaled_window(&self) -> u16 {
-        u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
+        let physical = self.rx_buffer.window();
+        let desired = match self.rx_window_limit {
+            Some(limit) => {
+                // Round the remaining promised window up to the window-scale step so
+                // uneven segment sizes never push the advertised right edge backward.
+                let keep_edge = Self::round_up_to_shift(
+                    self.promised_window_remaining(),
+                    self.remote_win_shift,
+                );
+                limit.max(keep_edge).min(physical)
+            }
+            None => physical,
+        };
+        u16::try_from(desired >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
     /// Return the last window field value, including scaling according to RFC 1323.
@@ -775,11 +1039,16 @@ impl<'a> Socket<'a> {
     /// advertise.
     #[inline]
     fn last_scaled_window(&self) -> Option<u16> {
-        let last_ack = self.remote_last_ack?;
-        let next_ack = self.remote_seq_no + self.rx_buffer.len();
-
-        let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        self.remote_last_ack?;
+        let promised = self.promised_window_remaining();
+        // Match `scaled_window()`'s rounding when a receive-window limit is active
+        // so a sub-step remainder (`0 < promised < 1 << shift`) does not compare `0`
+        // against `1` and spuriously trigger a window update while closing.
+        let last_win_adjusted = if self.rx_window_limit.is_some() {
+            Self::round_up_to_shift(promised, self.remote_win_shift).min(self.rx_buffer.window())
+        } else {
+            promised
+        };
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -1313,9 +1582,17 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    fn reclaim_deferred_rx_pages(&mut self) {
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer.reclaim_if_empty();
+        } else {
+            self.rx_buffer.drop_consumed_front_pages();
+        }
+    }
+
     fn recv_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
     where
-        F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
+        F: FnOnce(&'b mut RxBuffer<'a>) -> (usize, R),
     {
         self.recv_error_check()?;
 
@@ -1357,10 +1634,14 @@ impl<'a> Socket<'a> {
     ///
     /// See also [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
-        self.recv_impl(|rx_buffer| {
+        let size = self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
-        })
+        })?;
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer.reclaim_if_empty();
+        }
+        Ok(size)
     }
 
     /// Peek at a sequence of received octets without removing them from
@@ -1369,6 +1650,7 @@ impl<'a> Socket<'a> {
     /// This function otherwise behaves identically to [recv](#method.recv).
     pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
         self.recv_error_check()?;
+        self.reclaim_deferred_rx_pages();
 
         let buffer = self.rx_buffer.get_allocated(0, size);
         if !buffer.is_empty() {
@@ -1383,6 +1665,7 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        self.reclaim_deferred_rx_pages();
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -1420,6 +1703,13 @@ impl<'a> Socket<'a> {
         }
 
         self.state = state;
+        if state == State::Closed {
+            // Closed sockets accept no further segments, so out-of-order bytes behind
+            // holes can never become readable; release their pages while keeping any
+            // contiguous queued bytes intact for the reader.
+            self.assembler.clear();
+            self.rx_buffer.discard_unallocated();
+        }
 
         #[cfg(feature = "async")]
         {
@@ -1484,12 +1774,14 @@ impl<'a> Socket<'a> {
         // to be received.
         reply_repr.seq_number = self.remote_last_seq;
         reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
-        self.remote_last_ack = reply_repr.ack_number;
 
         // From RFC 1323:
         // The window field [...] of every outgoing segment, with the exception of SYN
         // segments, is right-shifted by [advertised scale value] bits[...]
+        // Compute the window before overwriting `remote_last_ack` so any active
+        // receive-window limit sees the previously advertised right edge.
         reply_repr.window_len = self.scaled_window();
+        self.remote_last_ack = reply_repr.ack_number;
         self.remote_last_win = reply_repr.window_len;
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
@@ -1589,6 +1881,7 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+        self.reclaim_deferred_rx_pages();
 
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
@@ -1776,8 +2069,6 @@ impl<'a> Socket<'a> {
                     // the checks done above imply this.
                     debug_assert!(overlap_start <= overlap_end);
 
-                    self.local_rx_last_seq = Some(repr.seq_number);
-
                     (
                         &repr.payload[overlap_start - segment_start..overlap_end - segment_start],
                         overlap_start - window_start,
@@ -1873,6 +2164,42 @@ impl<'a> Socket<'a> {
                 segment_start
             );
             control = TcpControl::None;
+        }
+
+        // Reserve pages before any socket state, FIN transition, or assembler change
+        // so a segment refused by the shared page budget leaves the socket untouched.
+        let will_accept_payload = !payload.is_empty()
+            && matches!(
+                (self.state, control),
+                (
+                    State::SynReceived | State::Established | State::FinWait1 | State::FinWait2,
+                    TcpControl::None | TcpControl::Fin
+                ) | (State::Closing | State::CloseWait, TcpControl::None)
+                    | (State::LastAck, TcpControl::None)
+            )
+            && !(self.state == State::LastAck && !ack_of_fin && ack_len == 0);
+
+        let rx_reservation = if will_accept_payload {
+            match self
+                .rx_buffer
+                .reserve_unallocated(payload_offset, payload.len())
+            {
+                Ok(reservation) => Some(reservation),
+                Err(()) => {
+                    net_debug!(
+                        "rx buffer: budget exhausted, dropping {} octets at offset {}",
+                        payload.len(),
+                        payload_offset
+                    );
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+
+        if !matches!(self.state, State::Listen | State::SynSent) {
+            self.local_rx_last_seq = Some(repr.seq_number);
         }
 
         // Validate and update the state.
@@ -1972,6 +2299,9 @@ impl<'a> Socket<'a> {
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
+                    self.remote_last_win =
+                        u16::try_from((self.remote_last_win as usize) << self.remote_win_shift)
+                            .unwrap_or(u16::MAX);
                     self.remote_win_shift = 0;
                 }
                 // Remote doesn't support timestamping, don't do it.
@@ -2203,6 +2533,13 @@ impl<'a> Socket<'a> {
             self.timer.set_for_idle(cx.now(), self.keep_alive);
         }
 
+        if self.state == State::Closed {
+            if let Some(reservation) = rx_reservation {
+                self.rx_buffer.release_reservation(reservation);
+            }
+            return None;
+        }
+
         let payload_len = payload.len();
         if payload_len == 0 {
             return None;
@@ -2215,6 +2552,9 @@ impl<'a> Socket<'a> {
             .assembler
             .add_then_remove_front(payload_offset, payload_len)
         else {
+            if let Some(reservation) = rx_reservation {
+                self.rx_buffer.release_reservation(reservation);
+            }
             net_debug!(
                 "assembler: too many holes to add {} octets at offset {}",
                 payload_len,
@@ -2229,7 +2569,10 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+        let reservation = rx_reservation.unwrap_or_else(RxReservation::none);
+        let len_written = self
+            .rx_buffer
+            .write_reserved(payload_offset, payload, reservation);
         debug_assert!(len_written == payload_len);
 
         if contig_len != 0 {
@@ -2430,6 +2773,8 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
+        self.reclaim_deferred_rx_pages();
+
         if self.tuple.is_none() {
             return Ok(());
         }
@@ -2596,8 +2941,15 @@ impl<'a> Socket<'a> {
             State::SynSent | State::SynReceived => {
                 repr.control = TcpControl::Syn;
                 repr.seq_number = self.local_seq_no;
-                // window len must NOT be scaled in SYNs.
-                repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
+                // Window len is unscaled in SYNs (RFC 7323). Apply any configured
+                // limit and align down to `1 << remote_win_shift` so the first scaled
+                // ACK never moves the advertised right edge backward.
+                let syn_avail = match self.rx_window_limit {
+                    Some(limit) => limit.min(self.rx_buffer.window()),
+                    None => self.rx_buffer.window(),
+                };
+                let syn_win = (syn_avail >> self.remote_win_shift) << self.remote_win_shift;
+                repr.window_len = u16::try_from(syn_win).unwrap_or(u16::MAX);
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
@@ -2824,7 +3176,13 @@ impl<'a> Socket<'a> {
         self.remote_last_win = if repr.control == TcpControl::Syn {
             // SYN and SYN|ACK carry an unscaled window (RFC 7323), whereas
             // `last_scaled_window()` and `process()` read `remote_last_win` as scaled.
-            repr.window_len >> self.remote_win_shift
+            // Round up so remembering `u16::MAX` never drops up to `(1 << shift) - 1`
+            // bytes and causes the first scaled ACK to move the right edge backward.
+            u16::try_from(
+                Self::round_up_to_shift(repr.window_len as usize, self.remote_win_shift)
+                    >> self.remote_win_shift,
+            )
+            .unwrap_or(u16::MAX)
         } else {
             repr.window_len
         };
@@ -3176,6 +3534,14 @@ mod test {
             assert_eq!(s1.remote_win_len, s2.remote_win_len, "remote_win_len");
             assert_eq!(s1.timer, s2.timer, "timer");
         }};
+    }
+
+    fn rx_ring_mut(s: &mut TestSocket) -> &mut SocketBuffer<'static> {
+        match &mut s.rx_buffer {
+            RxBuffer::Ring(buf) => buf,
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            RxBuffer::Paged(_) => panic!("expected ring receive buffer"),
+        }
     }
 
     fn socket() -> TestSocket {
@@ -4529,7 +4895,7 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
-        assert_eq!(s.rx_buffer.dequeue_many(6), &b"abcdef"[..]);
+        assert_eq!(rx_ring_mut(&mut s).dequeue_many(6), &b"abcdef"[..]);
     }
 
     #[test]
@@ -4570,9 +4936,9 @@ mod test {
 
         let mut s = socket_established_with_buffer_sizes(BUF_SIZE, BUF_SIZE);
 
-        let _ = s.rx_buffer.enqueue_slice(&send_buf[..8]);
-        let _ = s.rx_buffer.dequeue_many(6);
-        let _ = s.rx_buffer.enqueue_slice(&send_buf[..5]);
+        let _ = rx_ring_mut(&mut s).enqueue_slice(&send_buf[..8]);
+        let _ = rx_ring_mut(&mut s).dequeue_many(6);
+        let _ = rx_ring_mut(&mut s).enqueue_slice(&send_buf[..5]);
 
         let mut peeked_buf = [0u8; BUF_SIZE];
         let actually_peeked = s.peek_slice(&mut peeked_buf[..]).unwrap();
@@ -4719,7 +5085,7 @@ mod test {
         let mut s = socket_established();
         // Update our scaling parameters for a TCP with a scaled buffer.
         assert_eq!(s.rx_buffer.len(), 0);
-        s.rx_buffer = SocketBuffer::new(vec![0; 262143]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 262143]));
         s.assembler = Assembler::new();
         s.remote_win_scale = Some(0);
         s.remote_last_win = 65535;
@@ -7843,7 +8209,7 @@ mod test {
     #[test]
     fn test_zero_window_ack() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
         send!(
             s,
@@ -7883,7 +8249,7 @@ mod test {
     #[test]
     fn test_zero_window_ack_not_rate_limited() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
         send!(
             s,
@@ -7943,7 +8309,7 @@ mod test {
     #[test]
     fn test_zero_window_fin() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
         s.ack_delay = None;
 
@@ -7994,7 +8360,7 @@ mod test {
     #[test]
     fn test_zero_window_ack_on_window_growth() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
         send!(
             s,
@@ -8130,7 +8496,7 @@ mod test {
     #[test]
     fn test_announce_window_after_read() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
         send!(
             s,
@@ -8903,7 +9269,7 @@ mod test {
     #[test]
     fn test_buffer_wraparound_rx() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
         send!(
             s,
@@ -9490,7 +9856,7 @@ mod test {
     #[test]
     fn test_doesnt_accept_wrong_port() {
         let mut s = socket_established();
-        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.rx_buffer = RxBuffer::Ring(SocketBuffer::new(vec![0; 6]));
         s.assembler = Assembler::new();
 
         let tcp_repr = TcpRepr {
@@ -9907,7 +10273,10 @@ mod test {
             }]
         );
         assert_eq!(s.state, State::SynReceived);
-        assert_eq!(s.remote_last_win, u16::MAX >> expected_shift);
+        assert_eq!(
+            s.remote_last_win,
+            (u16::MAX as usize).div_ceil(1 << expected_shift) as u16
+        );
         assert_ne!(s.socket.poll_at(&mut s.cx), PollAt::Now);
 
         send!(
@@ -9982,5 +10351,825 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn socket_paged_established(
+        budget: crate::storage::PageBudget,
+        nominal_cap: usize,
+    ) -> TestSocket {
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut socket = Socket::new_paged(
+            PagedRecvBuffer::new(budget, nominal_cap),
+            SocketBuffer::new(vec![0; 64]),
+        );
+        socket.set_ack_delay(None);
+        let mut s = TestSocket {
+            socket,
+            cx: iface.inner,
+        };
+        s.state = State::Established;
+        s.tuple = Some(TUPLE);
+        s.local_seq_no = LOCAL_SEQ + 1;
+        s.remote_seq_no = REMOTE_SEQ + 1;
+        s.remote_last_seq = LOCAL_SEQ + 1;
+        s.remote_last_ack = Some(REMOTE_SEQ + 1);
+        s.remote_win_len = 256;
+        s.remote_win_scale = Some(0);
+        s.remote_last_win = s.scaled_window();
+        s
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn process_segment(
+        s: &mut TestSocket,
+        seq: TcpSeqNumber,
+        control: TcpControl,
+        payload: &[u8],
+    ) -> Option<TcpRepr<'static>> {
+        let repr = TcpRepr {
+            seq_number: seq,
+            ack_number: Some(s.remote_last_seq),
+            control,
+            payload,
+            ..SEND_TEMPL
+        };
+        let ip_repr = IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: repr.buffer_len(),
+            hop_limit: 64,
+        });
+        s.socket
+            .process(&mut s.cx, &ip_repr, &repr)
+            .map(|(_, reply)| reply)
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn dispatch_one(s: &mut TestSocket, millis: i64) -> Option<TcpRepr<'static>> {
+        let mut out = None;
+        s.cx.set_now(Instant::from_millis(millis));
+        let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+            out = Some(TcpRepr {
+                payload: &[],
+                ..repr
+            });
+            Ok::<(), ()>(())
+        });
+        out
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_paged_rx_random_segments_holes_and_reads_match_model() {
+        use crate::storage::PageBudget;
+
+        let page_size = 64;
+        let nominal_cap = 1024;
+        let budget = PageBudget::new(page_size, 32);
+        let mut s = socket_paged_established(budget.clone(), nominal_cap);
+
+        let total_len = 16_384usize;
+        let model: Vec<u8> = (0..total_len)
+            .map(|i| ((i.wrapping_mul(131)).wrapping_add(17) & 0xff) as u8)
+            .collect();
+
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut received = Vec::with_capacity(total_len);
+        let mut read_pos = 0usize;
+        let mut ack_pos = 0usize;
+        let mut tick = 1i64;
+
+        while read_pos < total_len {
+            let action = next_u64() % 10;
+            if action < 5 && ack_pos < total_len {
+                // Deliver an in-order, out-of-order, or partially overlapping segment.
+                let window_end = {
+                    let last_ack = s.remote_last_ack.unwrap();
+                    let last_win = (s.remote_last_win as usize) << s.remote_win_shift;
+                    let edge = last_ack + last_win;
+                    let start_seq = REMOTE_SEQ + 1;
+                    if edge > start_seq {
+                        (edge - start_seq).min(total_len)
+                    } else {
+                        ack_pos
+                    }
+                };
+                if window_end > ack_pos {
+                    let avail = window_end - ack_pos;
+                    let offset = match action {
+                        0 | 1 => 0,
+                        2 | 3 => (next_u64() as usize) % avail,
+                        _ => {
+                            // Overlap slightly before ack_pos when possible.
+                            0
+                        }
+                    };
+                    let seg_start = if action == 4 && ack_pos > 0 {
+                        ack_pos.saturating_sub(1 + ((next_u64() as usize) % 24))
+                    } else {
+                        ack_pos + offset
+                    };
+                    let seg_len = (1 + ((next_u64() as usize) % 150)).min(window_end - seg_start);
+                    if seg_len > 0 {
+                        let _ = process_segment(
+                            &mut s,
+                            REMOTE_SEQ + 1 + seg_start,
+                            TcpControl::None,
+                            &model[seg_start..seg_start + seg_len],
+                        );
+                        ack_pos = (s.remote_seq_no + s.recv_queue()) - (REMOTE_SEQ + 1);
+                    }
+                }
+            } else if action < 8 && s.can_recv() {
+                // Verify peek and peek_slice against the model before reading.
+                let want = 1 + ((next_u64() as usize) % 180);
+                let mut peek_buf = vec![0u8; want];
+                let peeked_slice = s.peek_slice(&mut peek_buf).unwrap();
+                assert_eq!(
+                    &peek_buf[..peeked_slice],
+                    &model[read_pos..read_pos + peeked_slice]
+                );
+                let peeked_ref = s.peek(want).unwrap().to_vec();
+                assert!(peeked_ref.len() <= page_size);
+                assert_eq!(
+                    &peeked_ref[..],
+                    &model[read_pos..read_pos + peeked_ref.len()]
+                );
+
+                if action == 5 {
+                    let mut tmp = vec![0u8; want];
+                    let n = s.recv_slice(&mut tmp).unwrap();
+                    assert_eq!(&tmp[..n], &model[read_pos..read_pos + n]);
+                    received.extend_from_slice(&tmp[..n]);
+                    read_pos += n;
+                } else {
+                    let max_take = want;
+                    let chunk = s
+                        .recv(|buf| {
+                            let take = buf.len().min(max_take);
+                            (take, buf[..take].to_vec())
+                        })
+                        .unwrap();
+                    assert_eq!(&chunk[..], &model[read_pos..read_pos + chunk.len()]);
+                    received.extend_from_slice(&chunk);
+                    read_pos += chunk.len();
+                }
+            } else {
+                // Flush pending ACK / window updates so the peer window stays open.
+                let _ = dispatch_one(&mut s, tick);
+                tick += 1;
+                if !s.can_recv() && ack_pos < total_len {
+                    let window_end = {
+                        let last_ack = s.remote_last_ack.unwrap();
+                        let last_win = (s.remote_last_win as usize) << s.remote_win_shift;
+                        ((last_ack + last_win) - (REMOTE_SEQ + 1)).min(total_len)
+                    };
+                    if window_end > ack_pos {
+                        let seg_len = (window_end - ack_pos).min(97);
+                        let _ = process_segment(
+                            &mut s,
+                            REMOTE_SEQ + 1 + ack_pos,
+                            TcpControl::None,
+                            &model[ack_pos..ack_pos + seg_len],
+                        );
+                        ack_pos = (s.remote_seq_no + s.recv_queue()) - (REMOTE_SEQ + 1);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(received, model);
+        let _ = dispatch_one(&mut s, tick);
+        assert_eq!(budget.used_pages(), 0);
+        assert_eq!(budget.refused_bytes(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_paged_rx_full_budget_behind_holes_still_finishes() {
+        use crate::storage::PageBudget;
+
+        let page_size = 256;
+        let max_pages = 8;
+        let budget = PageBudget::new(page_size, max_pages);
+        let mut s1 = socket_paged_established(budget.clone(), 4096);
+        let mut s2 = socket_paged_established(budget.clone(), 4096);
+
+        // Leave a 300-byte (> 1 page) hole at offset 0 on both sockets, then fill
+        // all 8 budget pages with out-of-order bytes starting at offset 300.
+        let hole_len = 300usize;
+        let ooo_len = 3 * page_size;
+        let total_len = hole_len + ooo_len;
+        let stream1: Vec<u8> = (0..total_len).map(|i| (i & 0xff) as u8).collect();
+        let stream2: Vec<u8> = (0..total_len).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+
+        // Offset 300..1068 touches pages 1, 2, 3, 4 = 4 pages per socket -> 8 pages total.
+        assert!(
+            process_segment(
+                &mut s1,
+                REMOTE_SEQ + 1 + hole_len,
+                TcpControl::None,
+                &stream1[hole_len..],
+            )
+            .is_some()
+        );
+        assert!(
+            process_segment(
+                &mut s2,
+                REMOTE_SEQ + 1 + hole_len,
+                TcpControl::None,
+                &stream2[hole_len..],
+            )
+            .is_some()
+        );
+        assert_eq!(budget.used_pages(), max_pages);
+        assert_eq!(budget.free_pages(), 0);
+        assert_eq!(s1.recv_queue(), 0);
+        assert_eq!(s2.recv_queue(), 0);
+
+        // A further out-of-order segment needing a new page beyond page 0 is refused.
+        let refused_payload = [0xAAu8; 64];
+        assert!(
+            process_segment(
+                &mut s1,
+                REMOTE_SEQ + 1 + 6 * page_size,
+                TcpControl::None,
+                &refused_payload,
+            )
+            .is_none()
+        );
+        assert_eq!(budget.used_pages(), max_pages);
+        assert_eq!(budget.refused_bytes(), refused_payload.len());
+
+        // Filling the holes at RCV.NXT still succeeds via the front-page exemption,
+        // unblocks both readers, and drains every byte cleanly.
+        let mut out1 = Vec::with_capacity(total_len);
+        let mut out2 = Vec::with_capacity(total_len);
+        let mut buf = [0u8; 512];
+        for (sock, stream, out) in [
+            (&mut s1, &stream1, &mut out1),
+            (&mut s2, &stream2, &mut out2),
+        ] {
+            let _ = process_segment(sock, REMOTE_SEQ + 1, TcpControl::None, &stream[..150]);
+            while sock.can_recv() {
+                let n = sock.recv_slice(&mut buf).unwrap();
+                out.extend_from_slice(&buf[..n]);
+            }
+            let _ = process_segment(
+                sock,
+                REMOTE_SEQ + 1 + 150,
+                TcpControl::None,
+                &stream[150..hole_len],
+            );
+            while sock.can_recv() {
+                let n = sock.recv_slice(&mut buf).unwrap();
+                out.extend_from_slice(&buf[..n]);
+            }
+        }
+
+        assert_eq!(out1, stream1);
+        assert_eq!(out2, stream2);
+        assert_eq!(budget.used_pages(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_paged_rx_stopped_readers_bounded_to_budget_plus_two_pages_per_conn() {
+        use crate::storage::PageBudget;
+
+        let page_size = 256;
+        let max_pages = 8;
+        let conn_count = 6;
+        let budget = PageBudget::new(page_size, max_pages);
+        let mut sockets: Vec<TestSocket> = (0..conn_count)
+            .map(|_| socket_paged_established(budget.clone(), 4096))
+            .collect();
+        let mut next_seq = vec![REMOTE_SEQ + 1; conn_count];
+
+        // Misalign half the sockets near the end of page 0 before stopping all readers.
+        let mut scratch = [0u8; 256];
+        for (idx, sock) in sockets.iter_mut().enumerate().take(conn_count / 2) {
+            let prefix_len = 251;
+            let prefix = vec![idx as u8; prefix_len];
+            let _ = process_segment(sock, next_seq[idx], TcpControl::None, &prefix);
+            next_seq[idx] += prefix_len;
+            // Drain all but 1 byte so head_offset = 250 and len = 1 (worst-case alignment).
+            assert_eq!(
+                sock.recv_slice(&mut scratch[..prefix_len - 1]).unwrap(),
+                prefix_len - 1
+            );
+        }
+
+        // Stop all readers and flood every connection with odd-sized segments.
+        let mut peak_pages = budget.used_pages();
+        const STEP: usize = 137;
+        let payload = [0x5Au8; STEP];
+        for _round in 0..16 {
+            for (idx, sock) in sockets.iter_mut().enumerate() {
+                let before_len = sock.recv_queue();
+                let _ = process_segment(sock, next_seq[idx], TcpControl::None, &payload);
+                if sock.recv_queue() > before_len {
+                    next_seq[idx] += sock.recv_queue() - before_len;
+                }
+                peak_pages = peak_pages.max(budget.used_pages());
+                assert!(
+                    budget.used_pages() <= max_pages + 2 * conn_count,
+                    "used_pages {} exceeded budget {} + 2 * {}",
+                    budget.used_pages(),
+                    max_pages,
+                    conn_count
+                );
+            }
+        }
+
+        assert!(
+            peak_pages > max_pages,
+            "expected stopped readers to exercise the front-page exemption past budget"
+        );
+        assert!(
+            budget.refused_bytes() > 0,
+            "expected budget exhaustion to refuse excess segments"
+        );
+
+        let mut drain = [0u8; 512];
+        for sock in &mut sockets {
+            while sock.can_recv() {
+                let _ = sock.recv_slice(&mut drain).unwrap();
+            }
+        }
+        assert_eq!(budget.used_pages(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_paged_rx_refused_segment_with_fin_leaves_socket_untouched() {
+        use crate::storage::PageBudget;
+
+        let page_size = 256;
+        let budget = PageBudget::new(page_size, 2);
+        let mut s = socket_paged_established(budget.clone(), 4096);
+
+        // Fill the two front pages completely so the next segment lands on page 2
+        // (past the `last_page < 2` exemption) with zero budget left.
+        let first = [0x11u8; 512];
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1, TcpControl::None, &first);
+        assert_eq!(budget.used_pages(), 2);
+        assert_eq!(s.recv_queue(), 512);
+
+        // Queue and transmit 1 byte so an incoming ACK would mutate tx_buffer/local_seq_no
+        // if a refused segment were partially processed.
+        assert_eq!(s.send_slice(b"x"), Ok(1));
+        assert!(dispatch_one(&mut s, 1).is_some());
+        assert_eq!(s.send_queue(), 1);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1);
+
+        // Send a FIN+payload segment that needs page 2 and also ACKs our pending tx byte.
+        let tail = b"final-bytes-1234";
+        let fin_repr = TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + 512,
+            ack_number: Some(LOCAL_SEQ + 2),
+            control: TcpControl::Fin,
+            payload: tail,
+            ..SEND_TEMPL
+        };
+        let ip_repr = IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: fin_repr.buffer_len(),
+            hop_limit: 64,
+        });
+        assert!(s.socket.process(&mut s.cx, &ip_repr, &fin_repr).is_none());
+
+        // Socket state must be untouched as if the segment never arrived.
+        assert_eq!(s.state(), State::Established);
+        assert!(!s.rx_fin_received);
+        assert_eq!(s.remote_seq_no, REMOTE_SEQ + 1);
+        assert_eq!(s.recv_queue(), 512);
+        assert_eq!(s.send_queue(), 1);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1);
+        assert_eq!(budget.used_pages(), 2);
+        assert_eq!(budget.refused_bytes(), tail.len());
+
+        // Drain both pages, then retransmit the exact FIN+payload segment.
+        let mut out = [0u8; 512];
+        assert_eq!(s.recv_slice(&mut out), Ok(512));
+        assert_eq!(out, first);
+        assert_eq!(budget.used_pages(), 0);
+
+        let _ = s.socket.process(&mut s.cx, &ip_repr, &fin_repr);
+        assert_eq!(s.state(), State::CloseWait);
+        assert!(s.rx_fin_received);
+        assert_eq!(s.send_queue(), 0);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 2);
+
+        let mut tail_out = [0u8; 32];
+        assert_eq!(s.recv_slice(&mut tail_out), Ok(tail.len()));
+        assert_eq!(&tail_out[..tail.len()], tail);
+        assert_eq!(s.recv_slice(&mut tail_out), Err(RecvError::Finished));
+        assert_eq!(budget.used_pages(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_recv_window_limit_edge_never_moves_back_and_needs_window_update() {
+        use crate::storage::PageBudget;
+
+        let nominal_cap = 8 * 1024 * 1024;
+        let expected_shift = 8u8;
+        let budget = PageBudget::new(64 * 1024, 16);
+
+        // 1. Pre-handshake limit < 65536 aligns down to `1 << shift` on SYN, and
+        //    declined window scaling in SYN|ACK restores unscaled `remote_last_win`.
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s_syn = TestSocket {
+            socket: Socket::new_paged(
+                PagedRecvBuffer::new(budget.clone(), nominal_cap),
+                SocketBuffer::new(vec![0; 64]),
+            ),
+            cx: iface.inner,
+        };
+        s_syn.set_ack_delay(None);
+        s_syn.set_recv_window_limit(Some(10_000));
+        s_syn
+            .socket
+            .connect(&mut s_syn.cx, REMOTE_END, LOCAL_END)
+            .unwrap();
+        let syn_out = dispatch_one(&mut s_syn, 1).expect("SYN");
+        assert_eq!(syn_out.control, TcpControl::Syn);
+        assert_eq!(syn_out.window_scale, Some(expected_shift));
+        assert_eq!(
+            syn_out.window_len,
+            (10_000 >> expected_shift) << expected_shift
+        );
+        // Peer declines window scaling in SYN|ACK.
+        let syn_ack = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: Some(s_syn.local_seq_no + 1),
+            window_scale: None,
+            ..SEND_TEMPL
+        };
+        let ip_repr = IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: syn_ack.buffer_len(),
+            hop_limit: 64,
+        });
+        let _ = s_syn.socket.process(&mut s_syn.cx, &ip_repr, &syn_ack);
+        assert_eq!(s_syn.remote_win_shift, 0);
+        assert_eq!(
+            s_syn.remote_last_win,
+            ((10_000 >> expected_shift) << expected_shift) as u16
+        );
+
+        // 2. Established with shift = 8: fall and rise the limit while delivering odd
+        //    segment sizes (in-order and OOO triggering immediate ack_reply).
+        let mut s = socket_paged_established(budget.clone(), nominal_cap);
+        assert_eq!(s.remote_win_shift, expected_shift);
+        s.set_recv_window_limit(Some(64 * 1024));
+        s.remote_last_win = ((64 * 1024) >> expected_shift) as u16;
+        let mut prev_edge =
+            s.remote_last_ack.unwrap() + ((s.remote_last_win as usize) << expected_shift);
+
+        // Drop the limit far below the already-advertised 64 KiB edge.
+        s.set_recv_window_limit(Some(4096));
+        assert!(!s.needs_window_update());
+
+        // Deliver an OOO segment first so ack_reply() fires immediately, then fill in odd steps.
+        let ooo_payload = [0x22u8; 601];
+        let ack = process_segment(
+            &mut s,
+            REMOTE_SEQ + 1 + 1360,
+            TcpControl::None,
+            &ooo_payload,
+        )
+        .expect("OOO segment must trigger immediate ACK");
+        let new_edge = ack.ack_number.unwrap() + ((ack.window_len as usize) << expected_shift);
+        assert!(
+            new_edge >= prev_edge,
+            "OOO ack_reply moved edge back: {new_edge} < {prev_edge}"
+        );
+        prev_edge = new_edge;
+
+        // Fill the gap (1360 B) — triggers immediate ack_reply and must shrink window_len
+        // (proving ack_reply computes scaled_window before overwriting remote_last_ack).
+        let prev_win = ack.window_len;
+        let gap_payload = [0x11u8; 1360];
+        let gap_ack = process_segment(&mut s, REMOTE_SEQ + 1, TcpControl::None, &gap_payload)
+            .expect("gap fill must trigger immediate ACK");
+        let gap_edge =
+            gap_ack.ack_number.unwrap() + ((gap_ack.window_len as usize) << expected_shift);
+        assert!(
+            gap_edge >= prev_edge,
+            "gap-fill ack_reply moved edge back: {gap_edge} < {prev_edge}"
+        );
+        assert!(
+            gap_ack.window_len < prev_win,
+            "window must contract as data arrives under lowered limit"
+        );
+        prev_edge = gap_edge;
+
+        // Drop limit to 0 and consume the rest of the promised window in odd steps.
+        s.set_recv_window_limit(Some(0));
+        let mut next_seq = REMOTE_SEQ + 1 + 1360 + 601;
+        let odd_sizes = [1360usize, 601, 333, 997, 513];
+        let mut tick = 2i64;
+        let mut step_idx = 0usize;
+        loop {
+            let remaining = if prev_edge > next_seq {
+                prev_edge - next_seq
+            } else {
+                0
+            };
+            if remaining == 0 {
+                break;
+            }
+            let chunk = odd_sizes[step_idx % odd_sizes.len()].min(remaining);
+            step_idx += 1;
+            let data = vec![0x33u8; chunk];
+            let _ = process_segment(&mut s, next_seq, TcpControl::None, &data);
+            next_seq += chunk;
+
+            // Drain immediately so physical window stays huge (~8 MiB) while limit == 0.
+            let mut tmp = [0u8; 2048];
+            while s.can_recv() {
+                let _ = s.recv_slice(&mut tmp).unwrap();
+            }
+
+            if let Some(reply) = dispatch_one(&mut s, tick) {
+                tick += 1;
+                let edge =
+                    reply.ack_number.unwrap() + ((reply.window_len as usize) << expected_shift);
+                assert!(
+                    edge >= prev_edge,
+                    "dispatch moved edge back: {edge} < {prev_edge}"
+                );
+                prev_edge = edge;
+            }
+        }
+        // Flush final zero-window ACK.
+        if let Some(reply) = dispatch_one(&mut s, tick) {
+            let edge = reply.ack_number.unwrap() + ((reply.window_len as usize) << expected_shift);
+            assert!(edge >= prev_edge);
+            assert_eq!(reply.window_len, 0);
+        }
+        assert_eq!(s.remote_last_win, 0);
+        assert!(!s.needs_window_update());
+
+        // Raise the limit: needs_window_update flips true and dispatch reopens the window.
+        s.set_recv_window_limit(Some(64 * 1024));
+        assert!(s.needs_window_update());
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        let reopen = dispatch_one(&mut s, tick + 1).expect("window reopen ACK");
+        assert_eq!(reopen.window_len, ((64 * 1024) >> expected_shift) as u16);
+        assert!(!s.needs_window_update());
+        assert_eq!(budget.used_pages(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_paged_rx_returns_all_pages_on_drain_reset_and_drop() {
+        use crate::config::ASSEMBLER_MAX_SEGMENT_COUNT;
+        use crate::storage::PageBudget;
+
+        let page_size = 64;
+        let budget = PageBudget::new(page_size, 64);
+
+        // 1. Drain via recv_slice (preserving OOO until hole fills, then reclaiming) and recv.
+        let mut s = socket_paged_established(budget.clone(), 4096);
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1, TcpControl::None, &[1u8; 20]);
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1 + 40, TcpControl::None, &[2u8; 20]);
+        assert_eq!(budget.used_pages(), 1);
+        let mut buf = [0u8; 64];
+        assert_eq!(s.recv_slice(&mut buf), Ok(20));
+        // OOO bytes still live in page 0, so draining queued bytes must keep page 0 intact.
+        assert_eq!(budget.used_pages(), 1);
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1 + 20, TcpControl::None, &[3u8; 20]);
+        assert_eq!(s.recv_slice(&mut buf), Ok(40));
+        assert_eq!(&buf[..20], &[3u8; 20]);
+        assert_eq!(&buf[20..40], &[2u8; 20]);
+        assert_eq!(budget.used_pages(), 0);
+
+        // Drain via recv closure releases its last page on the next mutable socket op.
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1 + 60, TcpControl::None, &[4u8; 30]);
+        assert_eq!(budget.used_pages(), 1);
+        assert_eq!(s.recv(|b| (b.len(), b.len())), Ok(30));
+        let _ = dispatch_one(&mut s, 1);
+        assert_eq!(budget.used_pages(), 0);
+
+        // 2. Assembler TooManyHolesError rolls back reserved pages cleanly.
+        for hole in 0..ASSEMBLER_MAX_SEGMENT_COUNT {
+            let off = 2 + hole * 4;
+            let _ = process_segment(
+                &mut s,
+                REMOTE_SEQ + 1 + 90 + off,
+                TcpControl::None,
+                &[5u8; 2],
+            );
+        }
+        let used_before = budget.used_pages();
+        assert!(used_before > 0);
+        // Place one more disjoint segment on a fresh page beyond current pages; assembler rejects.
+        assert!(
+            process_segment(
+                &mut s,
+                REMOTE_SEQ + 1 + 90 + 16 * page_size,
+                TcpControl::None,
+                &[6u8; 8],
+            )
+            .is_none()
+        );
+        assert_eq!(budget.used_pages(), used_before);
+        assert_eq!(budget.refused_bytes(), 0);
+
+        // 3. Reset returns all queued and OOO pages immediately.
+        s.reset();
+        assert_eq!(budget.used_pages(), 0);
+
+        // 4. Drop returns all queued and OOO pages immediately.
+        {
+            let mut s_drop = socket_paged_established(budget.clone(), 4096);
+            let _ = process_segment(&mut s_drop, REMOTE_SEQ + 1, TcpControl::None, &[7u8; 100]);
+            let _ = process_segment(
+                &mut s_drop,
+                REMOTE_SEQ + 1 + 5 * page_size,
+                TcpControl::None,
+                &[8u8; 50],
+            );
+            assert_eq!(budget.used_pages(), 3);
+        }
+        assert_eq!(budget.used_pages(), 0);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_syn_advertised_window_edge_never_moves_back_on_first_ack() {
+        use crate::storage::PageBudget;
+
+        let nominal_cap = 8 * 1024 * 1024;
+        let shift = 8u8;
+        let budget = PageBudget::new(64 * 1024, 16);
+
+        // 1. SYN advertises u16::MAX on the wire; lowering the limit before SYN|ACK must
+        //    keep the first scaled ACK at or above 65535 (256 << 8 = 65536, never 65280).
+        let (iface, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s = TestSocket {
+            socket: Socket::new_paged(
+                PagedRecvBuffer::new(budget.clone(), nominal_cap),
+                SocketBuffer::new(vec![0; 64]),
+            ),
+            cx: iface.inner,
+        };
+        s.set_ack_delay(None);
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END).unwrap();
+        let syn_out = dispatch_one(&mut s, 1).expect("SYN");
+        assert_eq!(syn_out.window_len, u16::MAX);
+        assert_eq!(syn_out.window_scale, Some(shift));
+
+        s.set_recv_window_limit(Some(4096));
+        let syn_ack = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: Some(s.local_seq_no + 1),
+            window_scale: Some(0),
+            ..SEND_TEMPL
+        };
+        let ip_repr = IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: syn_ack.buffer_len(),
+            hop_limit: 64,
+        });
+        let _ = s.socket.process(&mut s.cx, &ip_repr, &syn_ack);
+        let first_ack = dispatch_one(&mut s, 2).expect("first ACK");
+        assert!(((first_ack.window_len as usize) << shift) >= u16::MAX as usize);
+
+        // 2. When peer declines window scaling, unscaling restores u16::MAX (not 65280).
+        let (iface2, _, _) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s_unscaled = TestSocket {
+            socket: Socket::new_paged(
+                PagedRecvBuffer::new(budget, nominal_cap),
+                SocketBuffer::new(vec![0; 64]),
+            ),
+            cx: iface2.inner,
+        };
+        s_unscaled
+            .socket
+            .connect(&mut s_unscaled.cx, REMOTE_END, LOCAL_END)
+            .unwrap();
+        assert_eq!(
+            dispatch_one(&mut s_unscaled, 1).unwrap().window_len,
+            u16::MAX
+        );
+        let syn_ack_no_ws = TcpRepr {
+            window_scale: None,
+            ..syn_ack
+        };
+        let ip_repr_no_ws = IpReprIpvX(IpvXRepr {
+            src_addr: REMOTE_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Tcp,
+            payload_len: syn_ack_no_ws.buffer_len(),
+            hop_limit: 64,
+        });
+        let _ = s_unscaled
+            .socket
+            .process(&mut s_unscaled.cx, &ip_repr_no_ws, &syn_ack_no_ws);
+        assert_eq!(s_unscaled.remote_win_shift, 0);
+        assert_eq!(s_unscaled.remote_last_win, u16::MAX);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_window_limit_sub_step_remainder_does_not_trigger_window_update() {
+        use crate::storage::PageBudget;
+
+        let budget = PageBudget::new(64 * 1024, 16);
+        let mut s = socket_paged_established(budget, 8 * 1024 * 1024);
+        assert_eq!(s.remote_win_shift, 8);
+        s.set_ack_delay(Some(Duration::from_millis(10)));
+        s.remote_last_win = 1; // 256 B promised
+        s.set_recv_window_limit(Some(0));
+
+        // 100 B leaves 156 B (< 1 step) promised; must not spuriously trigger window update.
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1, TcpControl::None, &[0x11u8; 100]);
+        assert!(!s.needs_window_update());
+        assert_ne!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+
+        // Consuming the remaining 156 B closes the window to 0; raising the limit then reopens.
+        let _ = process_segment(
+            &mut s,
+            REMOTE_SEQ + 1 + 100,
+            TcpControl::None,
+            &[0x22u8; 156],
+        );
+        let zero_ack = dispatch_one(&mut s, 20).expect("delayed ACK");
+        assert_eq!(zero_ack.window_len, 0);
+        assert!(!s.needs_window_update());
+
+        s.set_recv_window_limit(Some(4096));
+        assert!(s.needs_window_update());
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    #[test]
+    fn test_closed_socket_discards_ooo_pages_while_preserving_readable_bytes() {
+        use crate::storage::PageBudget;
+
+        let page_size = 64;
+        let budget = PageBudget::new(page_size, 16);
+
+        // 1. abort() frees unreachable OOO pages immediately while readable bytes survive.
+        let mut s = socket_paged_established(budget.clone(), 4096);
+        let _ = process_segment(&mut s, REMOTE_SEQ + 1, TcpControl::None, &[0xAAu8; 20]);
+        for page_idx in 1..=3 {
+            let _ = process_segment(
+                &mut s,
+                REMOTE_SEQ + 1 + page_idx * page_size,
+                TcpControl::None,
+                &[0xBBu8; 16],
+            );
+        }
+        assert_eq!(budget.used_pages(), 4);
+
+        s.abort();
+        assert_eq!(budget.used_pages(), 1);
+        let mut out = [0u8; 32];
+        assert_eq!(s.recv_slice(&mut out), Ok(20));
+        assert_eq!(&out[..20], &[0xAAu8; 20]);
+        assert_eq!(budget.used_pages(), 0);
+        assert_eq!(s.recv_slice(&mut out), Err(RecvError::InvalidState));
+
+        // 2. Incoming RST with only OOO pages frees all pages immediately.
+        let mut s_rst = socket_paged_established(budget.clone(), 4096);
+        let _ = process_segment(
+            &mut s_rst,
+            REMOTE_SEQ + 1 + page_size,
+            TcpControl::None,
+            &[0xCCu8; 16],
+        );
+        let _ = process_segment(
+            &mut s_rst,
+            REMOTE_SEQ + 1 + 2 * page_size,
+            TcpControl::None,
+            &[0xDDu8; 16],
+        );
+        assert_eq!(budget.used_pages(), 2);
+        let _ = process_segment(&mut s_rst, REMOTE_SEQ + 1, TcpControl::Rst, &[]);
+        assert_eq!(s_rst.state(), State::Closed);
+        assert_eq!(budget.used_pages(), 0);
     }
 }
