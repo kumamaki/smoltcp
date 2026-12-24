@@ -1548,3 +1548,187 @@ fn test_ipv4_fragment_size() {
         );
     }
 }
+
+#[test]
+#[cfg(all(
+    feature = "medium-ip",
+    feature = "proto-ipv4",
+    feature = "socket-udp",
+    feature = "socket-dns"
+))]
+fn test_dns_reply_precedes_udp_socket_on_same_port() {
+    use crate::iface::SocketHandle;
+    use crate::socket::dns::{self, GetQueryResultError};
+    use crate::socket::udp;
+    use crate::wire::{DnsQueryType, IpListenEndpoint, UdpPacket};
+
+    let (mut iface, mut sockets, _device) = setup(Medium::Ip);
+    let local_ip = iface.ipv4_addr().unwrap();
+    let dns_server = Ipv4Address::new(192, 168, 69, 2);
+    let other_peer = Ipv4Address::new(192, 168, 69, 3);
+    let resolved_ip = Ipv4Address::new(93, 184, 216, 34);
+
+    let dns_handle = sockets.add(dns::Socket::new(
+        &[IpAddress::Ipv4(dns_server)],
+        alloc::vec::Vec::new(),
+    ));
+
+    let make_udp_socket = |port: u16| {
+        let mut sock = udp::Socket::new(
+            udp::PacketBuffer::new(
+                alloc::vec![udp::PacketMetadata::EMPTY; 4],
+                alloc::vec![0; 512],
+            ),
+            udp::PacketBuffer::new(
+                alloc::vec![udp::PacketMetadata::EMPTY; 4],
+                alloc::vec![0; 512],
+            ),
+        );
+        sock.bind(IpListenEndpoint { addr: None, port }).unwrap();
+        sock
+    };
+
+    let dispatch_query = |iface: &mut Interface,
+                          sockets: &mut SocketSet<'static>,
+                          dns_handle: SocketHandle,
+                          name: &str| {
+        let query = sockets
+            .get_mut::<dns::Socket<'static>>(dns_handle)
+            .start_query(iface.context(), name, DnsQueryType::A)
+            .unwrap();
+        let mut sent: Option<(u16, alloc::vec::Vec<u8>)> = None;
+        sockets
+            .get_mut::<dns::Socket<'static>>(dns_handle)
+            .dispatch(iface.context(), |_cx, (_ip, udp, payload)| {
+                sent = Some((udp.src_port, payload.to_vec()));
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        let (port, query_bytes) = sent.expect("dns query emitted");
+        (query, port, query_bytes)
+    };
+
+    let deliver_udp = |iface: &mut Interface,
+                       sockets: &mut SocketSet<'static>,
+                       src_addr: Ipv4Address,
+                       src_port: u16,
+                       dst_port: u16,
+                       payload: &[u8]| {
+        let udp_repr = UdpRepr { src_port, dst_port };
+        let mut udp_buf = alloc::vec![0u8; udp_repr.header_len() + payload.len()];
+        let mut udp_pkt = UdpPacket::new_unchecked(&mut udp_buf);
+        udp_repr.emit(
+            &mut udp_pkt,
+            &IpAddress::Ipv4(src_addr),
+            &IpAddress::Ipv4(local_ip),
+            payload.len(),
+            |buf| buf.copy_from_slice(payload),
+            &ChecksumCapabilities::default(),
+        );
+        let ip_repr = IpRepr::Ipv4(Ipv4Repr {
+            src_addr,
+            dst_addr: local_ip,
+            next_header: IpProtocol::Udp,
+            payload_len: udp_buf.len(),
+            hop_limit: 64,
+        });
+        iface
+            .inner
+            .process_udp(sockets, PacketMeta::default(), false, ip_repr, &udp_buf)
+            .is_none()
+    };
+
+    let build_dns_a_reply = |query_bytes: &[u8], addr: Ipv4Address| {
+        let mut reply = alloc::vec::Vec::with_capacity(query_bytes.len() + 16);
+        reply.extend_from_slice(&query_bytes[0..2]); // txid
+        reply.extend_from_slice(&0x8180u16.to_be_bytes()); // standard response, NOERROR
+        reply.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+        reply.extend_from_slice(&1u16.to_be_bytes()); // ancount
+        reply.extend_from_slice(&0u16.to_be_bytes()); // nscount
+        reply.extend_from_slice(&0u16.to_be_bytes()); // arcount
+        reply.extend_from_slice(&query_bytes[12..]); // question
+        reply.extend_from_slice(&0xc00cu16.to_be_bytes()); // name pointer
+        reply.extend_from_slice(&1u16.to_be_bytes()); // type A
+        reply.extend_from_slice(&1u16.to_be_bytes()); // class IN
+        reply.extend_from_slice(&60u32.to_be_bytes()); // ttl
+        reply.extend_from_slice(&4u16.to_be_bytes()); // rdlength
+        reply.extend_from_slice(&addr.octets());
+        reply
+    };
+
+    // 1. Live DNS query shares a port with a bound UDP socket: reply from the DNS server
+    //    must reach the DNS socket and never the UDP socket.
+    let (query1, port1, query1_bytes) =
+        dispatch_query(&mut iface, &mut sockets, dns_handle, "example.test");
+    let udp_handle1 = sockets.add(make_udp_socket(port1));
+    let reply1 = build_dns_a_reply(&query1_bytes, resolved_ip);
+
+    assert!(deliver_udp(
+        &mut iface,
+        &mut sockets,
+        dns_server,
+        53,
+        port1,
+        &reply1
+    ));
+    let resolved = sockets
+        .get_mut::<dns::Socket<'static>>(dns_handle)
+        .get_query_result(query1)
+        .expect("dns query must complete even when a udp socket shares its port");
+    assert_eq!(resolved.as_slice(), &[IpAddress::Ipv4(resolved_ip)]);
+    assert!(
+        !sockets.get::<udp::Socket<'static>>(udp_handle1).can_recv(),
+        "udp socket must not receive a live dns reply"
+    );
+
+    // 2. Once no live DNS query uses `port1`, a packet from the DNS server on port 53
+    //    must reach the UDP socket.
+    let after_payload = b"after-dns-finished";
+    assert!(deliver_udp(
+        &mut iface,
+        &mut sockets,
+        dns_server,
+        53,
+        port1,
+        after_payload
+    ));
+    let (data, meta) = sockets
+        .get_mut::<udp::Socket<'static>>(udp_handle1)
+        .recv()
+        .expect("udp socket must receive once no live dns query owns the port");
+    assert_eq!(data, after_payload);
+    assert_eq!(
+        meta.endpoint,
+        IpEndpoint::new(IpAddress::Ipv4(dns_server), 53)
+    );
+
+    // 3. While a live DNS query owns `port2`, a packet from a different host on port 53
+    //    must still reach the UDP socket without disturbing the pending DNS query.
+    let (query2, port2, _query2_bytes) =
+        dispatch_query(&mut iface, &mut sockets, dns_handle, "other.test");
+    let udp_handle2 = sockets.add(make_udp_socket(port2));
+    let other_payload = b"from-other-peer";
+    assert!(deliver_udp(
+        &mut iface,
+        &mut sockets,
+        other_peer,
+        53,
+        port2,
+        other_payload
+    ));
+    let (data, meta) = sockets
+        .get_mut::<udp::Socket<'static>>(udp_handle2)
+        .recv()
+        .expect("udp socket must receive packet from non-dns server");
+    assert_eq!(data, other_payload);
+    assert_eq!(
+        meta.endpoint,
+        IpEndpoint::new(IpAddress::Ipv4(other_peer), 53)
+    );
+    assert_eq!(
+        sockets
+            .get_mut::<dns::Socket<'static>>(dns_handle)
+            .get_query_result(query2),
+        Err(GetQueryResultError::Pending)
+    );
+}

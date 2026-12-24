@@ -15,6 +15,7 @@ use crate::wire::{self, IpAddress, IpProtocol, IpRepr, UdpRepr};
 use super::WakerRegistration;
 
 const DNS_PORT: u16 = 53;
+#[cfg(feature = "socket-mdns")]
 const MDNS_DNS_PORT: u16 = 5353;
 const RETRANSMIT_DELAY: Duration = Duration::from_millis(1_000);
 const MAX_RETRANSMIT_DELAY: Duration = Duration::from_millis(10_000);
@@ -367,12 +368,25 @@ impl<'a> Socket<'a> {
     }
 
     pub(crate) fn accepts(&self, ip_repr: &IpRepr, udp_repr: &UdpRepr) -> bool {
-        (udp_repr.src_port == DNS_PORT
+        let from_dns_server = udp_repr.src_port == DNS_PORT
             && self
                 .servers
                 .iter()
-                .any(|server| *server == ip_repr.src_addr()))
-            || (udp_repr.src_port == MDNS_DNS_PORT)
+                .any(|server| *server == ip_repr.src_addr());
+
+        self.queries.iter().flatten().any(|q| {
+            let State::Pending(pq) = &q.state else {
+                return false;
+            };
+            if pq.port != udp_repr.dst_port {
+                return false;
+            }
+            match pq.mdns {
+                MulticastDns::Disabled => from_dns_server,
+                #[cfg(feature = "socket-mdns")]
+                MulticastDns::Enabled => udp_repr.src_port == MDNS_DNS_PORT,
+            }
+        })
     }
 
     pub(crate) fn process(
